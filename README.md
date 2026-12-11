@@ -4,6 +4,16 @@ AstrBot RSS 订阅插件（LLM 增强版）。详见仓库内：
 - [NATURAL_LANGUAGE_SUBSCRIBE.md](NATURAL_LANGUAGE_SUBSCRIBE.md) — v1.4.0 自然语言订阅设计
 - [TWO_TOOL_AUDIT.md](TWO_TOOL_AUDIT.md) / [DEAD_CODE_AUDIT.md](DEAD_CODE_AUDIT.md) / [交接文档.md](交接文档.md) — 历史记录
 
+## 退订命令（v1.5.1 优化）
+
+`/myrss - <编号或关键词>` 有两条严格分开的解析路径：
+
+- `/myrss - 2` 只按 `/myrss list` 的编号退订。编号越界时会直接提示，
+  不会把 `2` 当成关键词，也不会发起远端搜索。
+- `/myrss - OpenAI` 会并发刷新当前群全部订阅源的远端频道信息（URL、标题、描述），
+  再在本地匹配。某个源暂时刷新失败不会阻止其他源匹配；只有唯一命中时才会退订，
+  多个命中会列出候选编号。
+
 ## 关掉「群内有人说话才推送」的限制（v1.4.1 新增）
 
 QQ 官方群的主动推送有一条前置条件：`_target_readiness()` 要求本次启动后**群内有人发过言**
@@ -65,4 +75,8 @@ plugins/astrbot_plugin_myrss  ──HTTP──▶  rsshub-vault（宿主，user 
 ### 已知依赖
 
 需要宿主上跑着 `rsshub-vault` 服务；没跑的话面板会明确显示「维护服务：连不上」，其余功能不受影响。
+
+## 变更记录
+
+- 1.5.1：优化 `/myrss -`，数字仅匹配列表编号；关键词可按远端最新频道信息匹配。
 

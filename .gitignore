@@ -191,6 +191,12 @@ cython_debug/
 # Ruff stuff:
 .ruff_cache/
 
+# MyRSS local AstrBot API credential (see AGENTS.md R1)
+apikey.txt
+
+# Local probe snapshots and run artifacts
+scripts/_probe/runs/
+
 # PyPI configuration file
 .pypirc
 
@@ -205,3 +211,12 @@ cython_debug/
 marimo/_static/
 marimo/_lsp/
 __marimo__/
+
+.pytest_cache/
+*.log
+agent-project.toml
+AGENTS.md
+ruff.toml
+tests/
+tools/
+scripts/

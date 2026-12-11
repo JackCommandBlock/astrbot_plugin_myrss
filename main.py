@@ -27,6 +27,8 @@ from astrbot.api.star import Context, Star, register
 from astrbot.api import AstrBotConfig
 import astrbot.api.message_components as Comp
 
+from .subscription_selector import resolve_remove_selector
+
 
 def _config_bool(value, default: bool) -> bool:
     """Parse WebUI values without treating the string ``"false"`` as true."""
@@ -681,7 +683,7 @@ class CardGen:
 
 
 
-@register("astrbot_plugin_myrss", "MyRSS", "RSS订阅插件(LLM增强版)", "1.4.1", "")
+@register("astrbot_plugin_myrss", "MyRSS", "RSS订阅插件(LLM增强版)", "1.5.1", "")
 class MyRssPlugin(Star):
     def __init__(self, context: Context, config: AstrBotConfig):
         super().__init__(context)
@@ -1076,6 +1078,15 @@ class MyRssPlugin(Star):
             if old_entry is None and not self.dh.data.get(full_url, {}).get("subscribers"):
                 self.dh.data.pop(full_url, None)
 
+    async def _fetch_remote_feed_info_for_remove(self, feed_url: str) -> dict | None:
+        """Fetch fresh channel metadata for keyword-based unsubscribe matching."""
+        raw = await self._fetch(feed_url, retries=1, timeout_seconds=12)
+        if raw is None:
+            return None
+        title, description, avatar = self.dh.parse_channel_info(raw)
+        if not str(title or "").strip():
+            return None
+        return {"title": title, "description": description, "avatar": avatar}
 
     async def remove_subscription_from_ui(self, origin: str, feed_url: str) -> dict:
         """Dashboard 精确退订一个群-源关系，不清空其他群与源级缓存。"""
@@ -1324,9 +1335,11 @@ class MyRssPlugin(Star):
             else:
                 self.logger.info("RSS调度: %s 每%d小时拉取，%d个订阅者", url, max_minutes // 60, len(subs))
 
-    async def _fetch(self, url: str):
+    async def _fetch(self, url: str, *, retries: int = 3, timeout_seconds: float = 30):
         headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"}
-        to = aiohttp.ClientTimeout(total=30, connect=10)
+        retry_count = max(int(retries), 1)
+        total_timeout = max(float(timeout_seconds), 1.0)
+        to = aiohttp.ClientTimeout(total=total_timeout, connect=min(10.0, total_timeout))
 
         async def _try(u: str):
             try:
@@ -1344,7 +1357,7 @@ class MyRssPlugin(Star):
                 return None
 
         data = None
-        for attempt in range(3):
+        for attempt in range(retry_count):
             data = await _try(url)
             if data is not None:
                 # 检查是否返回了HTML错误页而非XML (exact from old working commit)
@@ -1353,11 +1366,11 @@ class MyRssPlugin(Star):
                 if b'<html>' not in data[:500].lower():
                     return data
                 # 拿到HTML错误页，等几秒重试（等RSSHub内部缓存刷新）
-                if attempt < 2:
+                if attempt < retry_count - 1:
                     await asyncio.sleep(3)
                     continue
-                return data  # 第3次不管什么都返回
-            if attempt < 2:
+                return data  # 最后一次不管什么都返回
+            if attempt < retry_count - 1:
                 await asyncio.sleep(3)
 
         if data is not None:
@@ -2543,7 +2556,7 @@ class MyRssPlugin(Star):
 
     @myrss.command("-", alias={"remove"})
     async def cmd_remove_current_group(self, event: AstrMessageEvent, selector: str = ""):
-        """退订当前群的一个源。用法：/myrss - <列表编号或唯一关键词>"""
+        """退订当前群的一个源。数字只按编号解析，关键词会刷新远端频道信息。"""
         origin = event.unified_msg_origin
         if "GroupMessage" not in origin:
             yield event.plain_result("此命令只能在当前订阅群内使用。")
@@ -2555,26 +2568,58 @@ class MyRssPlugin(Star):
         if not value:
             yield event.plain_result("用法：/myrss - <编号或唯一关键词>；先用 /myrss list 查看。")
             return
-        matches = []
-        if value.isdigit() and 0 <= int(value) < len(urls):
-            matches = [urls[int(value)]]
-        else:
-            lowered = value.lower()
-            matches = [
-                feed_url for feed_url in urls
-                if lowered in feed_url.lower()
-                or lowered in self.dh.data.get(feed_url, {}).get("info", {}).get("title", "").lower()
-            ]
-        if len(matches) != 1:
+        if not urls:
+            yield event.plain_result("暂无订阅")
+            return
+
+        local_metadata = {}
+        for feed_url in urls:
+            info = self.dh.data.get(feed_url, {}).get("info", {})
+            local_metadata[feed_url] = info if isinstance(info, dict) else {}
+
+        result = await resolve_remove_selector(
+            urls,
+            value,
+            local_metadata,
+            self._fetch_remote_feed_info_for_remove,
+        )
+        for feed_url, error in result.failures.items():
+            self.logger.warning("MyRSS退订关键词远端刷新失败: %s (%s)", feed_url, error)
+
+        if result.is_index and not result.matches:
             yield event.plain_result(
-                "没有找到唯一订阅；请使用 /myrss list 查看编号。"
-                if not matches else
-                f"关键词匹配到 {len(matches)} 个源，请改用列表编号。"
+                f"编号 {value} 不存在；当前群共有 {len(urls)} 个订阅，"
+                "请先用 /myrss list 查看编号。"
             )
             return
+        if not result.matches:
+            refresh_note = (
+                f"已刷新 {len(urls)} 个远端源"
+                if not result.failures
+                else (
+                    f"已刷新 {len(urls) - len(result.failures)} 个远端源，"
+                    f"{len(result.failures)} 个刷新失败"
+                )
+            )
+            yield event.plain_result(
+                f"没有找到匹配的订阅（{refresh_note}）；请使用 /myrss list 查看编号。"
+            )
+            return
+        if len(result.matches) > 1:
+            labels = []
+            for feed_url in result.matches:
+                info = result.remote_info.get(feed_url) or local_metadata.get(feed_url, {})
+                title = info.get("title") or feed_url
+                labels.append(f" {urls.index(feed_url)}. {title}")
+            yield event.plain_result(
+                f"关键词匹配到 {len(result.matches)} 个源，请改用列表编号：\n"
+                + "\n".join(labels)
+            )
+            return
+        feed_url = result.matches[0]
         try:
-            result = await self.remove_subscription_from_ui(origin, matches[0])
-            yield event.plain_result(f"✅ 当前群已退订：{result.get('title')}")
+            removed = await self.remove_subscription_from_ui(origin, feed_url)
+            yield event.plain_result(f"✅ 当前群已退订：{removed.get('title')}")
         except Exception as exc:
             yield event.plain_result(f"❌ 退订失败：{exc}")
 
